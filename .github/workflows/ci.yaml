@@ -46,9 +46,18 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
-      # Download test service images before Makefile uses --pull never.
+      # Explicitly download test images.
+      # Compose uses pull_policy: never, so images
+      # must already exist in the local Docker cache.
+
       - name: Pull Integration Test Images
-        run: docker compose -f compose.test.yaml pull
+        run: |
+          docker pull postgres:17-alpine
+          docker pull redis:7.4-alpine
+
+          docker image inspect \
+            postgres:17-alpine \
+            redis:7.4-alpine
 
       - name: Validate Python Syntax
         run: python -m compileall -q app migrations tests
@@ -56,7 +65,6 @@ jobs:
       - name: Run Integration Tests
         run: make validate
 
-      # Build the exact image that will be scanned and published.
       - name: Build Application Image
         id: build_image
         run: |
@@ -167,6 +175,7 @@ jobs:
             [ -n "$tag" ] || continue
 
             echo "Publishing: $tag"
+
             docker tag "$LOCAL_IMAGE" "$tag"
             docker push "$tag"
           done <<< "$IMAGE_TAGS"
