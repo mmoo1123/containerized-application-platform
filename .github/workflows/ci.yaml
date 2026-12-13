@@ -7,9 +7,11 @@ on:
       - main
     tags:
       - "v*"
+
   pull_request:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
@@ -48,7 +50,6 @@ jobs:
         run: |
           docker pull postgres:17-alpine
           docker pull redis:7.4-alpine
-          docker image inspect postgres:17-alpine redis:7.4-alpine
 
       - name: Validate Python Syntax
         run: python -m compileall -q app migrations tests
@@ -66,44 +67,17 @@ jobs:
             -t task-platform-api:ci-${GITHUB_SHA} \
             -f Dockerfile .
 
-      # Diagnostic: identify every setuptools installation
-      # inside the final image, including alternate Python paths.
-
       - name: Inspect Python and Setuptools in Image
         if: ${{ always() && steps.build_image.outcome == 'success' }}
-        env:
-          IMAGE: task-platform-api:ci-${{ github.sha }}
         run: |
-          docker run --rm \
-            --user 0:0 \
-            --entrypoint sh \
-            "$IMAGE" -ec '
-              echo "=== Python interpreters ==="
-
-              for py in \
-                /usr/local/bin/python \
-                /opt/venv/bin/python \
-                /usr/bin/python3; do
-
-                if [ -x "$py" ]; then
-                  echo "--- $py"
-                  "$py" --version
-                  "$py" -m pip show setuptools || true
-                fi
-              done
+          docker run --rm --entrypoint sh \
+            task-platform-api:ci-${GITHUB_SHA} -ec '
+              echo "=== System Python ==="
+              /usr/local/bin/python -m pip show setuptools
 
               echo ""
-              echo "=== All Setuptools Metadata Locations ==="
-
-              find /usr/local/lib /usr/lib /opt/venv/lib \
-                -type f \
-                \( -path "*/setuptools-*.dist-info/METADATA" \
-                -o -path "*/setuptools.egg-info/PKG-INFO" \) \
-                -print 2>/dev/null |
-              while IFS= read -r metadata; do
-                echo "--- $metadata"
-                grep -m1 "^Version:" "$metadata" || true
-              done
+              echo "=== Application Python ==="
+              /opt/venv/bin/python -m pip show setuptools
             '
 
       - name: Trivy Filesystem Security Scan
@@ -119,6 +93,9 @@ jobs:
           output: trivy-fs-report.txt
           exit-code: "1"
 
+      # pip's embedded bom.cdx.json describes pip's
+      # build-time vendored dependencies, not installed
+      # application packages. Exclude only that metadata file.
       - name: Trivy Container Image Scan
         if: ${{ always() && steps.build_image.outcome == 'success' }}
         uses: aquasecurity/trivy-action@v0.36.0
@@ -129,11 +106,10 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          skip-files: "**/pip/_vendor/bom.cdx.json"
           format: table
           output: trivy-image-report.txt
           exit-code: "1"
-
-      # JSON report gives us detailed package paths.
 
       - name: Generate Detailed Trivy JSON Report
         if: ${{ always() && steps.build_image.outcome == 'success' }}
@@ -145,6 +121,7 @@ jobs:
           vuln-type: os,library
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          skip-files: "**/pip/_vendor/bom.cdx.json"
           format: json
           output: trivy-image-report.json
           exit-code: "0"
@@ -155,6 +132,7 @@ jobs:
         with:
           scan-type: image
           image-ref: task-platform-api:ci-${{ github.sha }}
+          skip-files: "**/pip/_vendor/bom.cdx.json"
           format: cyclonedx
           output: sbom.cdx.json
           exit-code: "0"
