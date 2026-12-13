@@ -1,0 +1,36 @@
+services:
+
+  test-db:
+    image: postgres:17-alpine
+    pull_policy: never
+    container_name: task-platform-test-db
+
+    environment:
+      POSTGRES_DB: taskdb_test
+      POSTGRES_USER: taskapp_test
+      POSTGRES_PASSWORD: local-test-only-password
+
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U taskapp_test -d taskdb_test
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  test-redis:
+    image: redis:7.4-alpine
+    pull_policy: never
+    container_name: task-platform-test-redis
+
+    ports:
+      - "127.0.0.1:6380:6379"
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
