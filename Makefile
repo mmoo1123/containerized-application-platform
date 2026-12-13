@@ -7,7 +7,7 @@ TEST_REDIS_URL := redis://127.0.0.1:6380/0
 .PHONY: test-stack-up test-stack-down test-db-migrate test-integration test validate
 
 test-stack-up:
-	docker compose -f compose.test.yaml up -d --pull never
+	docker compose -f compose.test.yaml up -d
 	@echo "Waiting for PostgreSQL and Redis..."
 	@for i in $$(seq 1 30); do \
 		if docker compose -f compose.test.yaml exec -T test-db pg_isready -U taskapp_test -d taskdb_test >/dev/null 2>&1 && \
