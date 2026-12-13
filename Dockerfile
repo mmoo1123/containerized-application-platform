@@ -1,231 +1,76 @@
+# ==========================================
+# Stage 1: Builder
+# ==========================================
 
-name: Containerized Application CI
+FROM python:3.12-slim AS builder
 
-on:
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
-  pull_request:
-    branches:
-      - main
-  workflow_dispatch:
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-permissions:
-  contents: read
-  packages: write
+RUN python -m venv "$VIRTUAL_ENV"
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+WORKDIR /build
 
-jobs:
-  security-and-test:
-    name: Test, Security Scan and Publish
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+COPY requirements.txt .
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
+RUN set -eux; \
+    python -m pip install --no-cache-dir --upgrade pip; \
+    python -m pip install --no-cache-dir -r requirements.txt; \
+    python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('Builder setuptools:', setuptools.__version__)"
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
 
-      - name: Install Dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+# ==========================================
+# Stage 2: Runtime
+# ==========================================
 
-      - name: Pull Integration Test Images
-        run: |
-          docker pull postgres:17-alpine
-          docker pull redis:7.4-alpine
-          docker image inspect postgres:17-alpine redis:7.4-alpine
+FROM python:3.12-slim AS runtime
 
-      - name: Validate Python Syntax
-        run: python -m compileall -q app migrations tests
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-      - name: Run Integration Tests
-        run: make validate
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
 
-      - name: Build Application Image
-        id: build_image
-        run: |
-          docker build \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.description=Containerized Task Management Platform" \
-            -t task-platform-api:ci-${GITHUB_SHA} \
-            -f Dockerfile .
+# Upgrade Debian security packages
+RUN set -eux; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /var/cache/apt/archives/*
 
-      # Diagnostic: identify every setuptools installation
-      # inside the final image, including alternate Python paths.
+# Create non-root application user
+RUN groupadd --gid 10001 app && \
+    useradd --uid 10001 \
+    --gid app \
+    --create-home \
+    --shell /usr/sbin/nologin \
+    app
 
-      - name: Inspect Python and Setuptools in Image
-        if: ${{ always() && steps.build_image.outcome == 'success' }}
-        env:
-          IMAGE: task-platform-api:ci-${{ github.sha }}
-        run: |
-          docker run --rm \
-            --user 0:0 \
-            --entrypoint sh \
-            "$IMAGE" -ec '
-              echo "=== Python interpreters ==="
+WORKDIR /app
 
-              for py in \
-                /usr/local/bin/python \
-                /opt/venv/bin/python \
-                /usr/bin/python3; do
+# Copy dependencies
+COPY --from=builder /opt/venv /opt/venv
 
-                if [ -x "$py" ]; then
-                  echo "--- $py"
-                  "$py" --version
-                  "$py" -m pip show setuptools || true
-                fi
-              done
+# Upgrade setuptools in both Python environments
+RUN set -eux; \
+    /usr/local/bin/python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    /opt/venv/bin/python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    /usr/local/bin/python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('System setuptools:', setuptools.__version__)"; \
+    /opt/venv/bin/python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('Application setuptools:', setuptools.__version__)"
 
-              echo ""
-              echo "=== All Setuptools Metadata Locations ==="
+# Copy application
+COPY --chown=app:app app/ ./app/
+COPY --chown=app:app migrations/ ./migrations/
+COPY --chown=app:app alembic.ini .
 
-              find /usr/local/lib /usr/lib /opt/venv/lib \
-                -type f \
-                \( -path "*/setuptools-*.dist-info/METADATA" \
-                -o -path "*/setuptools.egg-info/PKG-INFO" \) \
-                -print 2>/dev/null |
-              while IFS= read -r metadata; do
-                echo "--- $metadata"
-                grep -m1 "^Version:" "$metadata" || true
-              done
-            '
+# Run as non-root
+USER 10001:10001
 
-      - name: Trivy Filesystem Security Scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,misconfig,secret
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: table
-          output: trivy-fs-report.txt
-          exit-code: "1"
+EXPOSE 8000
 
-      - name: Trivy Container Image Scan
-        if: ${{ always() && steps.build_image.outcome == 'success' }}
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: task-platform-api:ci-${{ github.sha }}
-          scanners: vuln
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: table
-          output: trivy-image-report.txt
-          exit-code: "1"
+HEALTHCHECK --interval=30s --timeout=5s \
+    --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
 
-      # JSON report gives us detailed package paths.
-
-      - name: Generate Detailed Trivy JSON Report
-        if: ${{ always() && steps.build_image.outcome == 'success' }}
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: task-platform-api:ci-${{ github.sha }}
-          scanners: vuln
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          format: json
-          output: trivy-image-report.json
-          exit-code: "0"
-
-      - name: Generate Image SBOM
-        if: ${{ always() && steps.build_image.outcome == 'success' }}
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: task-platform-api:ci-${{ github.sha }}
-          format: cyclonedx
-          output: sbom.cdx.json
-          exit-code: "0"
-
-      - name: Upload Security Reports and SBOM
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: security-reports-${{ github.run_id }}
-          path: |
-            trivy-fs-report.txt
-            trivy-image-report.txt
-            trivy-image-report.json
-            sbom.cdx.json
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Set Lowercase Image Name
-        id: image_name
-        if: >-
-          github.event_name != 'pull_request' &&
-          (github.ref == 'refs/heads/main' ||
-           startsWith(github.ref, 'refs/tags/v'))
-        shell: bash
-        run: |
-          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "image=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
-
-      - name: Generate Docker Metadata
-        id: meta
-        if: >-
-          github.event_name != 'pull_request' &&
-          (github.ref == 'refs/heads/main' ||
-           startsWith(github.ref, 'refs/tags/v'))
-        uses: docker/metadata-action@v6.2.0
-        with:
-          images: ${{ steps.image_name.outputs.image }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=sha,format=long,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Login to GitHub Container Registry
-        if: >-
-          github.event_name != 'pull_request' &&
-          (github.ref == 'refs/heads/main' ||
-           startsWith(github.ref, 'refs/tags/v'))
-        uses: docker/login-action@v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push Verified Image to GHCR
-        if: >-
-          github.event_name != 'pull_request' &&
-          (github.ref == 'refs/heads/main' ||
-           startsWith(github.ref, 'refs/tags/v'))
-        env:
-          LOCAL_IMAGE: task-platform-api:ci-${{ github.sha }}
-          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
-        shell: bash
-        run: |
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            echo "Publishing: $tag"
-            docker tag "$LOCAL_IMAGE" "$tag"
-            docker push "$tag"
-          done <<< "$IMAGE_TAGS"
-
-      - name: Cleanup Test Containers
-        if: always()
-        run: make test-stack-down
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,3 +1,4 @@
+
 name: Containerized Application CI
 
 on:
@@ -6,11 +7,9 @@ on:
       - main
     tags:
       - "v*"
-
   pull_request:
     branches:
       - main
-
   workflow_dispatch:
 
 permissions:
@@ -28,7 +27,6 @@ jobs:
     timeout-minutes: 30
 
     steps:
-
       - name: Checkout Repository
         uses: actions/checkout@v7
 
@@ -46,18 +44,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
-      # Explicitly download test images.
-      # Compose uses pull_policy: never, so images
-      # must already exist in the local Docker cache.
-
       - name: Pull Integration Test Images
         run: |
           docker pull postgres:17-alpine
           docker pull redis:7.4-alpine
-
-          docker image inspect \
-            postgres:17-alpine \
-            redis:7.4-alpine
+          docker image inspect postgres:17-alpine redis:7.4-alpine
 
       - name: Validate Python Syntax
         run: python -m compileall -q app migrations tests
@@ -74,6 +65,46 @@ jobs:
             --label "org.opencontainers.image.description=Containerized Task Management Platform" \
             -t task-platform-api:ci-${GITHUB_SHA} \
             -f Dockerfile .
+
+      # Diagnostic: identify every setuptools installation
+      # inside the final image, including alternate Python paths.
+
+      - name: Inspect Python and Setuptools in Image
+        if: ${{ always() && steps.build_image.outcome == 'success' }}
+        env:
+          IMAGE: task-platform-api:ci-${{ github.sha }}
+        run: |
+          docker run --rm \
+            --user 0:0 \
+            --entrypoint sh \
+            "$IMAGE" -ec '
+              echo "=== Python interpreters ==="
+
+              for py in \
+                /usr/local/bin/python \
+                /opt/venv/bin/python \
+                /usr/bin/python3; do
+
+                if [ -x "$py" ]; then
+                  echo "--- $py"
+                  "$py" --version
+                  "$py" -m pip show setuptools || true
+                fi
+              done
+
+              echo ""
+              echo "=== All Setuptools Metadata Locations ==="
+
+              find /usr/local/lib /usr/lib /opt/venv/lib \
+                -type f \
+                \( -path "*/setuptools-*.dist-info/METADATA" \
+                -o -path "*/setuptools.egg-info/PKG-INFO" \) \
+                -print 2>/dev/null |
+              while IFS= read -r metadata; do
+                echo "--- $metadata"
+                grep -m1 "^Version:" "$metadata" || true
+              done
+            '
 
       - name: Trivy Filesystem Security Scan
         uses: aquasecurity/trivy-action@v0.36.0
@@ -102,6 +133,22 @@ jobs:
           output: trivy-image-report.txt
           exit-code: "1"
 
+      # JSON report gives us detailed package paths.
+
+      - name: Generate Detailed Trivy JSON Report
+        if: ${{ always() && steps.build_image.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: task-platform-api:ci-${{ github.sha }}
+          scanners: vuln
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: json
+          output: trivy-image-report.json
+          exit-code: "0"
+
       - name: Generate Image SBOM
         if: ${{ always() && steps.build_image.outcome == 'success' }}
         uses: aquasecurity/trivy-action@v0.36.0
@@ -120,6 +167,7 @@ jobs:
           path: |
             trivy-fs-report.txt
             trivy-image-report.txt
+            trivy-image-report.json
             sbom.cdx.json
           if-no-files-found: warn
           retention-days: 30
@@ -173,9 +221,7 @@ jobs:
         run: |
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-
             echo "Publishing: $tag"
-
             docker tag "$LOCAL_IMAGE" "$tag"
             docker push "$tag"
           done <<< "$IMAGE_TAGS"
