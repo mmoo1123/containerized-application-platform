@@ -7,14 +7,17 @@ FROM python:3.12-slim AS builder
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-RUN python -m venv $VIRTUAL_ENV
+RUN python -m venv "$VIRTUAL_ENV"
 
 WORKDIR /build
 
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN set -eux; \
+    python -m pip install --no-cache-dir --upgrade pip; \
+    python -m pip install --no-cache-dir -r requirements.txt; \
+    python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('Builder setuptools:', setuptools.__version__)"
 
 
 # ==========================================
@@ -51,10 +54,10 @@ COPY --from=builder /opt/venv /opt/venv
 
 # Upgrade setuptools in both Python environments
 RUN set -eux; \
-    /usr/local/bin/python -m pip install \
-        --no-cache-dir --upgrade "setuptools>=78.1.1"; \
-    /opt/venv/bin/python -m pip install \
-        --no-cache-dir --upgrade "setuptools>=78.1.1"
+    /usr/local/bin/python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    /opt/venv/bin/python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"; \
+    /usr/local/bin/python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('System setuptools:', setuptools.__version__)"; \
+    /opt/venv/bin/python -c "import setuptools; from packaging.version import Version; assert Version(setuptools.__version__) >= Version('78.1.1'); print('Application setuptools:', setuptools.__version__)"
 
 # Copy application
 COPY --chown=app:app app/ ./app/
@@ -66,10 +69,8 @@ USER 10001:10001
 
 EXPOSE 8000
 
-# Healthcheck
 HEALTHCHECK --interval=30s --timeout=5s \
     --start-period=15s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3)"]
 
-# Application startup
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
